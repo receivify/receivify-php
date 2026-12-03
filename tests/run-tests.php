@@ -260,6 +260,26 @@ try {
     ok('bad_ticker is not retryable', !$e->isRetryable());
 }
 
+/* Newer server codes map to the closest existing class, raw code intact. */
+foreach ([
+    ['payout_address_missing', 409, 'ReceivifyNotAllowedError'],
+    ['payout_address_mismatch', 400, 'ReceivifyBadDestinationError'],
+    ['totp_required', 401, 'ReceivifyUnauthorizedError'],
+    ['email_code_invalid', 401, 'ReceivifyInvalidCodeError'],
+    ['totp_locked', 429, 'ReceivifyRateLimitedError'],
+] as $case) {
+    list($code, $status, $class) = $case;
+    $t = new FakeTransport([['status' => $status, 'body' => ['error' => $code, 'detail' => 'x']]]);
+    $rcv = client($t, ['max_retries' => 0]);
+    try {
+        $rcv->getInvoice('x');
+        ok("$code throws", false);
+    } catch (ReceivifyApiError $e) {
+        is_same("$code maps to $class", $class, get_class($e));
+        is_same("$code keeps its raw code", $code, $e->getErrorCode());
+    }
+}
+
 /* An error code this SDK has never seen must NOT crash it. */
 $t = new FakeTransport([['status' => 418, 'body' => ['error' => 'teapot_unavailable', 'detail' => 'Invented in the future.']]]);
 $rcv = client($t);
@@ -388,6 +408,32 @@ is_same('disableAddress targets the forward', 'https://api.example.test/api/v1/a
 
 /* ---------------------------------------------------------------- secrets */
 
+
+section('Payment links and account');
+$t = new FakeTransport([
+    ['status' => 201, 'body' => ['id' => 'pl_1', 'title' => 'Coffee']],
+    ['body' => ['id' => 'pl_1']],
+    ['body' => ['data' => [['id' => 'pl_1']], 'has_more' => false, 'next_cursor' => null]],
+    ['body' => ['id' => 'pl_1', 'active' => false]],
+    ['body' => ['plan' => 'free']],
+]);
+$rcv = client($t);
+$link = $rcv->createPaymentLink(['title' => 'Coffee', 'amount_fiat' => '20.00', 'currency' => 'USD', 'junk' => 'x', 'idempotency_key' => 'k1']);
+is_same('createPaymentLink returns the link', 'pl_1', $link['id']);
+is_same('createPaymentLink POSTs to /api/v1/payment-links', 'POST', $t->last()['method']);
+ok('createPaymentLink URL', substr($t->last()['url'], -21) === '/api/v1/payment-links');
+is_same('createPaymentLink sends only known fields', ['title' => 'Coffee', 'amount_fiat' => '20.00', 'currency' => 'USD'], $t->lastJson());
+is_same('createPaymentLink carries the Idempotency-Key', 'k1', $t->last()['headers']['Idempotency-Key']);
+$rcv->getPaymentLink('pl 1/..');
+ok('getPaymentLink escapes the id', substr($t->last()['url'], -33) === '/api/v1/payment-links/pl%201%2F..');
+$list = $rcv->listPaymentLinks(['limit' => 5, 'active' => true]);
+is_same('listPaymentLinks returns the envelope', 'pl_1', $list->first()['id']);
+ok('listPaymentLinks encodes active as a real boolean string', strpos($t->last()['url'], 'active=true') !== false && strpos($t->last()['url'], 'limit=5') !== false);
+$rcv->deactivatePaymentLink('pl_1');
+is_same('deactivatePaymentLink uses DELETE', 'DELETE', $t->last()['method']);
+$acct = $rcv->getAccount();
+is_same('getAccount returns the overview', 'free', $acct['plan']);
+ok('getAccount hits /api/v1/account with the key', substr($t->last()['url'], -15) === '/api/v1/account' && isset($t->last()['headers']['Authorization']));
 section('Webhook secret rotation');
 
 $t = new FakeTransport([[
@@ -529,6 +575,31 @@ throws('excess precision is an error, not a silent truncation', 'ReceivifyExcept
 throws('a non-numeric amount is an error', 'ReceivifyException', function () {
     Receivify::fromBaseUnits('1.5', 8);
 });
+
+section('Fee Guard hidden pairs (ReceivifyPayoutGate)');
+
+$gateStore = null;
+$gateLoad = function () use (&$gateStore) { return $gateStore; };
+$gateSave = function ($s) use (&$gateStore) { $gateStore = $s; };
+$gateRows = [['symbol' => 'usdt', 'payout_ready' => true], ['symbol' => 'btc', 'payout_ready' => true]];
+
+$gate = new ReceivifyPayoutGate(client(new FakeTransport([['status' => 200, 'body' => ['data' => $gateRows, 'has_more' => false, 'next_cursor' => null, 'fee_guard' => ['status' => 'ok', 'hidden' => ['USDT_Tron', 'eth_base'], 'checked_at' => '2026-11-16T10:00:00Z']]]])), $gateLoad, $gateSave);
+is_same('the ready symbols are unchanged by the block', ['usdt', 'btc'], $gate->readySymbols(true));
+is_same('hiddenPairs lists the block, lowercased', ['usdt_tron', 'eth_base'], $gate->hiddenPairs());
+
+$gateStore = null;
+$gate = new ReceivifyPayoutGate(client(new FakeTransport([['status' => 200, 'body' => ['data' => $gateRows, 'has_more' => false, 'next_cursor' => null]]])), $gateLoad, $gateSave);
+$gate->readySymbols(true);
+is_same('an old server without the block hides nothing', [], $gate->hiddenPairs());
+
+$gateStore = ['fetched_at' => time() - 1000, 'checked_at' => time(), 'ready' => ['usdt'], 'hidden' => ['usdt_tron']];
+is_same('a state older than 15 minutes is ignored (fail open)', [], $gate->hiddenPairs());
+$gateStore = ['fetched_at' => time() - 100, 'checked_at' => time(), 'ready' => ['usdt'], 'hidden' => ['usdt_tron']];
+is_same('a fresh state is honoured', ['usdt_tron'], $gate->hiddenPairs());
+$gateStore = null;
+is_same('never read: nothing hidden', [], $gate->hiddenPairs());
+$gateStore = ['fetched_at' => time(), 'checked_at' => time(), 'ready' => ['usdt']];
+is_same('a state saved before Fee Guard existed: nothing hidden', [], $gate->hiddenPairs());
 
 section('Safety');
 

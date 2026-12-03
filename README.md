@@ -1,14 +1,11 @@
 # Receivify PHP SDK
 
-Official PHP SDK for [Receivify](https://receivify.io), the non-custodial crypto
-payment gateway. The same core our WooCommerce, OpenCart, PrestaShop and Magento
-plugins use, for any custom PHP store.
+The reusable core every PHP integration in this repo wraps — WooCommerce,
+OpenCart, PrestaShop, Magento, and any custom store.
 
-[![CI](https://github.com/receivify/receivify-php/actions/workflows/ci.yml/badge.svg)](https://github.com/receivify/receivify-php/actions/workflows/ci.yml)
-
-- **One file, no dependencies.** PHP 7.4+ and ext-curl. Works with Composer or
-  as a single `require_once`.
-- Implements the frozen v1 API ([reference](https://receivify.io/docs)):
+- **One file, no dependencies.** PHP 7.4+ and ext-curl. No Composer, no
+  framework, no autoloader.
+- Implements the frozen v1 surface in [`openapi.yaml`](../../openapi.yaml):
   invoices, forwarding addresses (including the pause/disable kill switch),
   tickers/assets, webhook-secret rotation, list auto-pagination and typed errors.
 
@@ -20,14 +17,7 @@ With Composer:
 composer require receivify/receivify
 ```
 
-```php
-require __DIR__ . '/vendor/autoload.php';
-
-$rcv = new Receivify('https://receivify.io', getenv('RECEIVIFY_API_KEY'));
-```
-
-Without Composer, copy [`src/Receivify.php`](src/Receivify.php) next to your code
-and require it:
+Or without Composer, copy [`src/Receivify.php`](src/Receivify.php) next to your code and require it:
 
 ```php
 require_once __DIR__ . '/Receivify.php';
@@ -76,6 +66,33 @@ header('Location: ' . $invoice['checkout_url']);
 have already used returns the **existing** invoice with a 201, never a second
 one. Combined with `Idempotency-Key`, a retried checkout can never mint two
 invoices for one order.
+
+Optional `return_url` / `cancel_url` (https only, at most 2048 characters) send
+the payer back to your store from the hosted checkout: after `paid` (a Back to
+store button plus a 3-second auto-redirect they can stop), and after expiry or
+cancellation.
+
+### Retrying an order after its invoice expired
+
+Because a repeated `reference` returns the existing invoice **even once it has
+expired**, a customer coming back to pay an old order would get the dead one.
+`createOrderInvoice()` handles this for shop orders: it walks the order's payment
+attempts (`<platform>-<token>-<order>`, then `…-a2`, `…-a3`), reuses an invoice
+that is still open (so a double-click still creates one invoice), and moves on to
+a fresh one when the previous attempt is dead or its reference was used with
+other terms. No attempt counter needs storing.
+
+```php
+$token   = Receivify::newStoreToken();   // generate once per install, persist it
+$invoice = $rcv->createOrderInvoice([
+    'amount_fiat'  => '25.00',
+    'currency'     => 'USD',
+] + array_filter(Receivify::tickerToAssetChain('usdt_tron')) + [
+    'callback_url' => 'https://store.example/receivify-webhook',
+    'return_url'   => 'https://store.example/orders/' . $orderId . '/thanks',
+], 'shop', $token, (string) $orderId);
+// Receivify::parseOrderReference($data['reference'], 'shop', $token) maps any attempt back to $orderId.
+```
 
 ### Create a forwarding address (standing deposit address)
 
@@ -270,14 +287,20 @@ try {
 | `not_enabled` | `ReceivifyNotEnabledError` |
 | `no_target` | `ReceivifyNoTargetError` |
 | `invalid_token` | `ReceivifyInvalidTokenError` |
+| `payout_address_mismatch` | `ReceivifyBadDestinationError` |
 | `unauthorized` | `ReceivifyUnauthorizedError` |
 | `bad_signature` | `ReceivifyBadSignatureError` |
+| `totp_required`, `email_code_required`, `telegram_code_required` | `ReceivifyUnauthorizedError` |
+| `totp_invalid`, `email_code_invalid`, `telegram_code_invalid` | `ReceivifyInvalidCodeError` |
+| `email_unverified`, `customer_emails_locked`, `not_available` | `ReceivifyApiError` |
 | `signup_disabled` | `ReceivifySignupDisabledError` |
 | `not_found` | `ReceivifyNotFoundError` |
 | `already_exists` | `ReceivifyAlreadyExistsError` |
 | `already_enabled` | `ReceivifyAlreadyEnabledError` |
 | `not_allowed` | `ReceivifyNotAllowedError` |
+| `payout_address_missing` | `ReceivifyNotAllowedError` |
 | `rate_limited` | `ReceivifyRateLimitedError` (`getRetryAfter()`) |
+| `totp_locked` | `ReceivifyRateLimitedError` |
 | `internal` | `ReceivifyInternalError` |
 | `upstream_error` | `ReceivifyUpstreamError` |
 | `rate_unavailable` | `ReceivifyRateUnavailableError` |
@@ -352,6 +375,22 @@ Static helpers
   Receivify::toBaseUnits($dec, $decimals)  decimal string    -> exact base units
 ```
 
+### Return delay and payout readiness
+
+- `createInvoice([... 'return_redirect_seconds' => 3])`: seconds the hosted
+  paid screen waits before returning to `return_url` (0–30; 0 = a "Back to
+  store" button only). Validated as a whole number and clamped
+  (`Receivify::redirectSeconds()`).
+- `listAccountAssets()`: the authenticated `GET /api/v1/assets`, with each
+  asset's `payout_ready`. `getPayoutStatus()`: `GET /api/v1/payout-status`
+  (per network: status, masked address, assets; read-only by design: payout
+  addresses can only be changed in the dashboard, never with an API key).
+- `new ReceivifyPayoutGate($client, $load, $save)`: which assets can be invoiced
+  now, with the cache policy the cart plugins share (fresh for 5 minutes, last
+  known state kept for an hour when Receivify is unreachable, then nothing).
+  An invoice for a coin without a payout address fails with
+  `payout_address_missing` (409).
+
 ## The webhook envelope
 
 One shape for **every** event family:
@@ -385,10 +424,37 @@ One shape for **every** event family:
 The old pre-envelope shape (`{event, sequence, invoice: {...}}`) is gone. Read
 `data`, not `invoice`.
 
+## Payment details for an order (2.1.0)
+
+Keep what was paid on your order, from any invoice payload — a webhook's
+`data`, `getPublicInvoice()` or `getInvoice()`:
+
+```php
+$before = load_from_your_order();                      // null the first time
+$after  = Receivify::orderPayment($data, $before);    // merged, never shrinks
+if (Receivify::orderPaymentChanged($before, $after)) save_on_your_order($after);
+foreach (Receivify::newPayments($before, $after) as $tx) {
+    add_order_note('Receivify: payment transaction ' . $tx['txid'] . ' ' . $tx['explorer_url']);
+}
+echo Receivify::paymentPanelHtml($after, $translatedLabels);   // escaped HTML
+```
+
+`orderPayment()` returns the order total LOCKED at invoice creation
+(`fiat_amount`, `fiat_currency`), the crypto amount, symbol and network
+(`crypto_expected`, `symbol`, `network`), every transaction
+(`payments[]`: `txid`, `explorer_url` — http/https only —, `confirmations`,
+`amount_decimal`), `status`, `paid_at` and `balance`
+(`none|under|exact|over` with `difference`). Txids accumulate, confirmations
+only grow, a paid invoice never reads unpaid after a late event, and an older
+payment attempt without money never replaces a paid one. `paymentRows()`,
+`paymentBalanceText()`, `paymentLabels()`, `shortTxid()`,
+`safeExplorerUrl()` and `networkName()` are the pieces, for a platform that
+renders its own markup.
+
 ## Tests
 
 ```
-php tests/run-tests.php    # or: composer test
+php tests/run-tests.php
 ```
 
 Stock PHP, no Composer, no PHPUnit, **no network** — the HTTP layer is injected
@@ -408,9 +474,23 @@ $rcv->setTransport(function (array $req) {
 });
 ```
 
+## Account overview
+
+`GET /api/v1/account` returns what the account has unlocked plus live account health (cached by the server for about a minute per API key).
+
+```php
+$account = $rcv->getAccount();   // what the account has unlocked + live health
+```
+
 ## Version
 
-`Receivify::VERSION` — `2.0.0`. Sent as `User-Agent: receivify-php/2.0.0`.
+`Receivify::VERSION` — `2.3.0`. Sent as `User-Agent: receivify-php/2.3.0`.
+
+2.3.0 adds `getAccount()` and the payment-link methods (`createPaymentLink`, `getPaymentLink`, `listPaymentLinks`, `autoPagingPaymentLinks`, `deactivatePaymentLink`). Nothing existing changed.
+
+2.2.0 adds `ReceivifyPayoutGate::hiddenPairs()`: the pairs the merchant's opt-in Fee Guard hides from customers right now (`fee_guard.hidden` in the same assets answer the gate already reads; `[]` when absent, never read, or older than 15 minutes). Nothing existing changed.
+
+2.1.0 added the order payment helpers (below).
 
 ### Upgrading from 1.x
 
@@ -426,3 +506,9 @@ $rcv->setTransport(function (array $req) {
 - Errors are now typed. `catch (Exception $e)` still catches everything.
 
 MIT.
+
+## Links
+
+- Website: https://receivify.io
+- Documentation and API reference: https://receivify.io/docs
+- Terms of service: https://receivify.io/terms
