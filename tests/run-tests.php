@@ -533,7 +533,15 @@ section('Event classification');
 
 is_same('invoice.paid releases the order', 'paid', Receivify::classifyEvent('invoice.paid'));
 is_same('invoice.swept releases the order', 'paid', Receivify::classifyEvent('invoice.swept'));
-is_same('sweep.sent releases the order', 'paid', Receivify::classifyEvent('sweep.sent'));
+is_same('sweep.sent with a paid/swept invoice releases the order', 'paid', Receivify::classifyEvent('sweep.sent', ['status' => 'swept']));
+is_same('sweep.sent without a status does NOT release the order', 'ignore', Receivify::classifyEvent('sweep.sent'));
+is_same('sweep.sent for a part payment is never paid', 'partial_forwarded', Receivify::classifyEvent('sweep.sent', ['status' => 'partial_expired']));
+is_same('invoice.paid carrying partial_settlement is never paid', 'partial_forwarded', Receivify::classifyEvent('invoice.paid', ['status' => 'paid', 'partial_settlement' => ['amount' => '1']]));
+is_same('invoice.swept with a non-paid status is ignored', 'ignore', Receivify::classifyEvent('invoice.swept', ['status' => 'expired']));
+is_same('invoice.paid with status paid releases the order', 'paid', Receivify::classifyEvent('invoice.paid', ['status' => 'paid']));
+is_same('invoice.partial_forwarded is a note, never paid', 'partial_forwarded', Receivify::classifyEvent('invoice.partial_forwarded', ['status' => 'partial_expired']));
+is_same('isPaidEvent refuses sweep.sent without a status', false, Receivify::isPaidEvent('sweep.sent', []));
+is_same('isPaidEvent accepts invoice.paid without a status', true, Receivify::isPaidEvent('invoice.paid', []));
 is_same('invoice.confirming is not payment', 'confirming', Receivify::classifyEvent('invoice.confirming'));
 is_same('invoice.partial is an under-payment', 'underpaid', Receivify::classifyEvent('invoice.partial'));
 is_same('invoice.partial_expired is a closed under-payment', 'underpaid_expired', Receivify::classifyEvent('invoice.partial_expired'));
